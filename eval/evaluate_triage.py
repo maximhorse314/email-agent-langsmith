@@ -7,7 +7,7 @@ from datetime import datetime
 
 from openevals.llm import create_llm_as_judge
 from eval.prompt import TRIAGE_CLASSIFICATION_PROMPT
-from eval.email_dataset import examples
+from eval.email_dataset import examples_triage
 
 from email_assistant.email_assistant import email_assistant
 from email_assistant.email_assistant_react import email_assistant_react
@@ -24,12 +24,12 @@ if not client.has_dataset(dataset_name=dataset_name):
 
     # Create the dataset
     dataset = client.create_dataset(
-        dataset_name="Interrupt Workshop: E-mail Triage Dataset", 
+        dataset_name=dataset_name, 
         description="A dataset of e-mails and their triage decisions."
     )
 
     # Add examples to the dataset
-    client.create_examples(dataset_id=dataset.id, examples=examples)
+    client.create_examples(dataset_id=dataset.id, examples=examples_triage)
 
 # Target functions that run our email assistants
 def target_email_assistant(inputs: dict) -> dict:
