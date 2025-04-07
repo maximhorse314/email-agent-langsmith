@@ -10,7 +10,7 @@ from langgraph.types import interrupt, Command
 
 from langmem import create_search_memory_tool, create_memory_store_manager
 
-from email_assistant.prompts import triage_system_prompt, triage_user_prompt, agent_system_prompt_memory, default_triage_instructions, default_background, default_response_preferences, default_cal_preferences
+from email_assistant.prompts import triage_system_prompt, triage_user_prompt, agent_system_prompt_hitl_memory, default_triage_instructions, default_background, default_response_preferences, default_cal_preferences
 from email_assistant.schemas import State, RouterSchema, StateInput
 from email_assistant.utils import parse_email, format_for_display, format_email_markdown
 
@@ -185,43 +185,11 @@ def triage_router(state: State, store: BaseStore) -> Command[Literal["response_a
         }
 
     elif classification == "notify":
-        print("🔔 Classification: NOTIFY - This email contains important information")  
+        print("🔔 Classification: NOTIFY - This email contains important information") 
 
-        # Create interrupt for Agent Inbox
-        request = {
-            "action_request": {
-                "action": f"Email Assistant: {classification}",
-                "args": {}
-            },
-            "config": {
-                "allow_ignore": False,  
-                "allow_respond": True, # Allow user feedback if decision is not correct 
-                "allow_edit": False, 
-                "allow_accept": True, # Allow user to accept decision 
-            },
-            # Email to show in Agent Inbox
-            "description": email_markdown,
-        }
-
-        # Send to Agent Inbox and wait for response
-        response = interrupt([request])[0]
-
-        # Accept the decision and end   
-        if response["type"] == "accept":
-            goto = END 
-
-        # If user provides feedback, update memory  
-        elif response["type"] == "response":
-            # Add feedback to messages 
-            user_input = response["args"]
-            messages.append({"role": "user",
-                            "content": f"Here is feedback on how the user would prefer the email to be classified: {user_input}"
-                            })
-            # Update memory with feedback using the memory manager
-            triage_feedback_memory_manager.invoke({"messages": messages})
-            goto = END
-
-        # Update the state 
+        # Next node
+        goto = "triage_interrupt_handler"
+        # Update the state
         update = {
             "messages": messages,
             "classification_decision": classification,
@@ -229,6 +197,61 @@ def triage_router(state: State, store: BaseStore) -> Command[Literal["response_a
 
     else:
         raise ValueError(f"Invalid classification: {classification}")
+    return Command(goto=goto, update=update)
+
+def triage_interrupt_handler(state: State, store: BaseStore) -> Command[Literal["response_agent", "__end__"]]:
+    """Handles interrupts from the triage step"""
+    
+    # Parse the email input
+    author, to, subject, email_thread = parse_email(state["email_input"])
+
+    # Create email markdown for Agent Inbox in case of notification  
+    email_markdown = format_email_markdown(subject, author, to, email_thread)
+
+    # Create messages to save to memory
+    messages = [{"role": "user",
+                "content": f"Classification Decision: {state['classification_decision']} for email: {email_markdown}"
+                }]
+
+    # Create interrupt for Agent Inbox
+    request = {
+        "action_request": {
+            "action": f"Email Assistant: {state['classification_decision']}",
+            "args": {}
+        },
+        "config": {
+            "allow_ignore": False,  
+            "allow_respond": True, # Allow user feedback if decision is not correct 
+            "allow_edit": False, 
+            "allow_accept": True, # Allow user to accept decision 
+        },
+        # Email to show in Agent Inbox
+        "description": email_markdown,
+    }
+
+    # Send to Agent Inbox and wait for response
+    response = interrupt([request])[0]
+
+    # Accept the decision and end   
+    if response["type"] == "accept":
+        goto = END 
+
+    # If user provides feedback, update memory  
+    elif response["type"] == "response":
+        # Add feedback to messages 
+        user_input = response["args"]
+        messages.append({"role": "user",
+                        "content": f"Here is feedback on how the user would prefer the email to be classified: {user_input}"
+                        })
+        # Update memory with feedback using the memory manager
+        triage_feedback_memory_manager.invoke({"messages": messages})
+        goto = END
+
+    # Update the state 
+    update = {
+        "messages": messages,
+    }
+
     return Command(goto=goto, update=update)
 
 def llm_call(state: State, store: BaseStore):
@@ -255,12 +278,13 @@ def llm_call(state: State, store: BaseStore):
         "messages": [
             llm_with_tools.invoke(
                 [
-                    {"role": "system", "content": agent_system_prompt_memory}
+                    {"role": "system", "content": agent_system_prompt_hitl_memory}
                 ]
                 + state["messages"]
             )
         ]
     }
+    
 
 def interrupt_handler(state: State, store: BaseStore):
     """Creates an interrupt for human review of tool calls"""
@@ -395,14 +419,22 @@ def interrupt_handler(state: State, store: BaseStore):
                 result.append({"role": "tool", "content": observation, "tool_call_id": current_id})
 
         elif response["type"] == "ignore":
-            # Don't execute the tool
-            result.append({"role": "tool", "content": "Tool execution cancelled by user", "tool_call_id": tool_call["id"]})
-            
+            # Update relevant domain-specific memory
+            if tool_call["name"] == "write_email":
+                # Add context about email response preferences
+                response_preferences_memory_manager.invoke({
+                    "messages": state["messages"] + [{"role": "user", "content": f"User decided to ignore this email! Make note of this as an few shot example."}]
+                })
+            elif tool_call["name"] == "schedule_meeting":
+                # Add context about calendar preferences
+                cal_preferences_memory_manager.invoke({
+                    "messages": state["messages"] + [{"role": "user", "content": f"User decided to ignore this email! Make note of this as an few shot example."}]
+                })
+
         elif response["type"] == "response":
             # User provided feedback
             user_feedback = response["args"]
             result.append({"role": "tool", "content": f"Feedback: {user_feedback}", "tool_call_id": tool_call["id"]})
-            
             # Also update relevant domain-specific memory
             if tool_call["name"] == "write_email":
                 # Add context about email response preferences
@@ -448,21 +480,13 @@ agent_builder.add_edge("interrupt_handler", "llm_call")
 # Compile the agent - nodes will receive store parameter automatically
 response_agent = agent_builder.compile()
 
-# TODO: These are not needed (and will be ignored) when we deploy with langgraph server 
-from langgraph.store.memory import InMemoryStore
-from langgraph.checkpoint.memory import MemorySaver
-
-# Create the store for cross-thread memory
-store = InMemoryStore()
-
-# Create a checkpointer for thread-level persistence
-checkpointer = MemorySaver()
-
 # Build overall workflow with store and checkpointer
-email_assistant = (
+overall_workflow = (
     StateGraph(State, input=StateInput)
     .add_node(triage_router)
+    .add_node(triage_interrupt_handler)
     .add_node("response_agent", response_agent)
     .add_edge(START, "triage_router")
-    .compile(checkpointer=checkpointer, store=store)
 )
+
+email_assistant = overall_workflow.compile()
