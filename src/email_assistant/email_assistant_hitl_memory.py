@@ -120,15 +120,15 @@ def triage_router(state: State, store: BaseStore) -> Command[Literal["triage_int
     """
     
     # Search for existing triage_preferences memory
-    results = triage_feedback_memory_manager.search()
-    triage_instructions=results[0].value['content']
+    result = triage_feedback_memory_manager.search()
+    triage_instructions=result[0].value.content
     
     # Search for existing background memory
     results = background_memory_manager.search()
     # Handle collection of memory objects
     memories = []
     for result in results:
-        memories.append(result.value['content']['content'])
+        memories.append(result.value.content)
     background_content = "\n".join(memories)
         
     # Format system prompt with background and triage instructions
@@ -252,12 +252,12 @@ def llm_call(state: State, store: BaseStore):
     """LLM decides whether to call a tool or not"""
 
     # Search for existing cal_preferences memory
-    results = cal_preferences_memory_manager.search()
-    cal_preferences=results[0].value['content']['content']
+    result = cal_preferences_memory_manager.search()
+    cal_preferences=result[0].value.content
     
     # Search for existing response_preferences memory
-    results = response_preferences_memory_manager.search()
-    response_preferences=results[0].value['content']['content']
+    result = response_preferences_memory_manager.search()
+    response_preferences=result[0].value.content
 
     return {
         "messages": [
