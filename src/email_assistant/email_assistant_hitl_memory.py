@@ -67,17 +67,17 @@ llm_router = llm.with_structured_output(RouterSchema)
 llm = init_chat_model("openai:gpt-4o", tool_choice="required", temperature=0.0)
 llm_with_tools = llm.bind_tools(tools)
 
-# Feedback memory managers for writing to memory Store 
+# Memory managers 
 triage_feedback_memory_manager = create_memory_store_manager(
     llm,
     namespace=("email_assistant", "triage_preferences"),
     instructions="""Extract user email triage preferences into a single set of rules.
     Format the information as a string explaining the criteria for each category.""",
     enable_inserts=False, # Update profile in-place,
-    enable_deletes=False # Do not delete profile from memory
+    enable_deletes=False, # Do not delete profile from memory
+    default=default_triage_instructions
 )
 
-# Default schema is content str 
 response_preferences_memory_manager = create_memory_store_manager(
     llm,
     namespace=("email_assistant", "response_preferences"),
@@ -85,7 +85,8 @@ response_preferences_memory_manager = create_memory_store_manager(
     If you are given a set of rules, do not remove any rules and simply include them in the resulting profile.
     If you are given feedback on an email response, update the profile to reflect the new preferences.""",
     enable_inserts=False, # Update profile in-place,
-    enable_deletes=False # Do not delete profile from memory
+    enable_deletes=False, # Do not delete profile from memory
+    default=default_response_preferences
 )
 
 cal_preferences_memory_manager = create_memory_store_manager(
@@ -94,7 +95,8 @@ cal_preferences_memory_manager = create_memory_store_manager(
     instructions="""Extract user email calendar preferences into a single set of rules.
     Format the information as a string explaining the criteria for each category.""",
     enable_inserts=False, # Update profile in-place,
-    enable_deletes=False # Do not delete profile from memory
+    enable_deletes=False, # Do not delete profile from memory
+    default=default_cal_preferences
 )   
 
 background_memory_manager = create_memory_store_manager(
@@ -103,7 +105,8 @@ background_memory_manager = create_memory_store_manager(
     instructions="""Extract user email background information about the user, their key connections, and other relevant information.
     Format this as a collection of short memories that can be easily recalled.""",
     enable_inserts=True, # Update background in-place,
-    enable_deletes=True # Since this is a collection, we can delete items (if they are no longer relevant)
+    enable_deletes=True, # Since this is a collection, we can delete items (if they are no longer relevant)
+    default=default_background
 )
 
 # Nodes 
@@ -115,43 +118,19 @@ def triage_router(state: State, store: BaseStore) -> Command[Literal["triage_int
     - Company-wide announcements
     - Messages meant for other teams
     """
-
-    
-
-    # Get background information from memory or initialize with defaults
-    background_content = get_memory_collection(
-        store,
-        ("email_assistant", "background"),
-        default_background,
-        background_memory_manager
-    )
     
     # Search for existing triage_preferences memory
-    results = store.search(("email_assistant", "triage_preferences"))
-    # If memory exists, return its content
-    if results:
-        triage_instructions=results[0].value['content']
-    # If memory doesn't exist, put it in the store
-    if not results:
-        # Here, we initialize the store with default triage instructions
-        store.put(("email_assistant", "triage_preferences"),"triage_preferences",{"kind": "Memory", "content": {"content": default_triage_instructions}})
-        triage_instructions = default_triage_instructions
-
+    results = triage_feedback_memory_manager.search()
+    triage_instructions=results[0].value['content']
+    
     # Search for existing background memory
-    results = store.search(("email_assistant", "background"))
-    # If memory exists, return its content
-    if results:
-         # Handle collection of memory objects
-        memories = []
-        for result in results:
-            memories.append(result.value['content']['content'])
-        background_content = "\n".join(memories)
-    # If memory doesn't exist, put it in the store
-    if not results:
-        # Here, we initialize the store with default triage instructions
-        store.put(("email_assistant", "background"),"background",{"kind": "Memory", "content": {"content": default_background}})
-        background_content = default_background
-     
+    results = background_memory_manager.search()
+    # Handle collection of memory objects
+    memories = []
+    for result in results:
+        memories.append(result.value['content']['content'])
+    background_content = "\n".join(memories)
+        
     # Format system prompt with background and triage instructions
     system_prompt = triage_system_prompt.format(
         background=background_content,
@@ -272,29 +251,13 @@ def triage_interrupt_handler(state: State, store: BaseStore) -> Command[Literal[
 def llm_call(state: State, store: BaseStore):
     """LLM decides whether to call a tool or not"""
 
-    # TODO: Will to add default param to the memory manager that avoid all of this and we can supply default_cal_preferences directly to the memory manager.
     # Search for existing cal_preferences memory
-    results = store.search(("email_assistant", "cal_preferences"))
-    # If memory exists, return its content
-    if results:
-        cal_preferences=results[0].value['content']['content']
-    # If memory doesn't exist, put it in the store
-    if not results:
-        # Here, we initialize the store with default cal preferences
-        # Create a schema Memory with content key and type str 
-        store.put(("email_assistant", "cal_preferences"),"cal_preferences",{"kind": "Memory", "content": {"content": default_cal_preferences}})
-        cal_preferences = default_cal_preferences
-
+    results = cal_preferences_memory_manager.search()
+    cal_preferences=results[0].value['content']['content']
+    
     # Search for existing response_preferences memory
-    results = store.search(("email_assistant", "response_preferences"))
-    # If memory exists, return its content
-    if results:
-        response_preferences=results[0].value['content']['content']
-    # If memory doesn't exist, put it in the store
-    if not results:
-        # Here, we initialize the store with default response preferences
-        store.put(("email_assistant", "response_preferences"),"response_preferences",{"kind": "Memory", "content": {"content": default_response_preferences}})
-        response_preferences = default_response_preferences
+    results = response_preferences_memory_manager.search()
+    response_preferences=results[0].value['content']['content']
 
     return {
         "messages": [
@@ -317,7 +280,7 @@ def interrupt_handler(state: State, store: BaseStore):
     # Iterate over the tool calls in the last message
     for tool_call in state["messages"][-1].tool_calls:
         
-        # TODO (discuss w/ Vadym): FIND BETTER WAY TO HANDLE THIS
+        # Allowed tools for HITL
         hitl_tools = ["write_email", "schedule_meeting", "Question"]
         
         # If tool is not in our HITL list, execute it directly without interruption
@@ -392,18 +355,16 @@ def interrupt_handler(state: State, store: BaseStore):
             tool = tools_by_name[tool_call["name"]]
             
             # Get edited args from Agent Inbox
-            # TODO: Talk to Brace. This is confusing. 
             edited_args = response["args"]["args"]
 
             # Save feedback in memory and update the write_email tool call with the edited content from Agent Inbox
             if tool_call["name"] == "write_email":
 
-                # TODO: Explain here, we update the memory in the namespace with the messages from the state
+                # We update the memory in the namespace with the messages from the state
                 response_preferences_memory_manager.invoke({
                     "messages": state["messages"] + [{"role": "user", "content": f"Here is a better way to respond to emails: {edited_args}"}]
                 })
                 
-                # TODO (discuss w/ Vadym): FIND BETTER WAY TO HANDLE THIS 
                 # Update the AI message's tool call with edited content (reference to the message in the state)
                 ai_message = state["messages"][-1]
                 current_id = tool_call["id"]
