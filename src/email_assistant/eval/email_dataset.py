@@ -17,6 +17,8 @@ Thanks!
 Alice""",
 }
 
+
+
 # Common notification email
 NOTIFICATION_EMAIL = {
     "author": "System Admin <sysadmin@company.com>",
